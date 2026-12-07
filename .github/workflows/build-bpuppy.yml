@@ -1,0 +1,73 @@
+name: Build bPuppy Firmware (Shared I2C0)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'drivers/**'
+      - 'frozen/**'
+      - 'patches/**'
+      - 'CMakeLists.txt'
+      - 'sdkconfig.bpuppy'
+      - '.github/workflows/build-bpuppy.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.1.2
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare components & patches
+        shell: bash
+        run: |
+          set -e
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          source /opt/esp/idf/export.sh
+
+          # Mode B pass: let IDF Component Manager download managed_components
+          idf.py set-target esp32s3
+
+          # Move micropython-helper to components/ so local patches persist (matching CMakeLists.txt)
+          mkdir -p components
+          if [ -d managed_components/mr9you__micropython-helper ]; then
+            rm -rf components/mr9you__micropython-helper
+            mv managed_components/mr9you__micropython-helper components/
+          fi
+
+          # Apply upstream MicroPython patches idempotently (same as build.sh)
+          for p in patches/*.patch; do
+            [ -e "$p" ] || continue
+            if git -c core.autocrlf=false apply --check --reverse "$p" 2>/dev/null; then
+              echo "Patch already applied: $(basename "$p")"
+            else
+              git -c core.autocrlf=false apply "$p"
+              echo "Applied patch: $(basename "$p")"
+            fi
+          done
+
+          # Clean Mode B build artifacts so Mode A loads sdkconfig.bpuppy cleanly
+          rm -rf build sdkconfig
+
+      - name: Build bPuppy MicroPython firmware
+        shell: bash
+        run: |
+          set -e
+          source /opt/esp/idf/export.sh
+          idf.py build
+
+          ls -lh build/micropython_bpuppy.bin build/bootloader/bootloader.bin build/partition_table/partition-table.bin
+          sha256sum build/micropython_bpuppy.bin build/bootloader/bootloader.bin build/partition_table/partition-table.bin
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bpuppy-oled-i2c-firmware
+          retention-days: 30
+          path: |
+            build/micropython_bpuppy.bin
+            build/bootloader/bootloader.bin
+            build/partition_table/partition-table.bin
