@@ -9,6 +9,7 @@
 #include "py/obj.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "driver/i2c.h"
 #include "esp_timer.h"
 #include "esp_log.h"
@@ -70,7 +71,8 @@
 typedef enum { IMU_CHIP_UNKNOWN=0, IMU_CHIP_6050, IMU_CHIP_9250, IMU_CHIP_6500 } imu_chip_t;
 
 static bool g_imu_ready, g_mag_ready, g_i2c_installed;
-static i2c_port_t g_i2c_port;
+static i2c_port_t g_i2c_port = I2C_NUM_0;
+static SemaphoreHandle_t g_i2c_mtx = NULL;
 static uint8_t g_mpu_addr;
 static imu_chip_t g_imu_chip = IMU_CHIP_UNKNOWN;
 static float g_bias_ax, g_bias_ay, g_bias_az;
@@ -92,12 +94,42 @@ static void imu_task_main(void *pvParam);
 static void imu_load_cal(void);
 static void imu_save_cal(void);
 
+static inline bool i2c_lock(TickType_t wait_ticks) {
+    if (!g_i2c_mtx) return true;
+    return xSemaphoreTake(g_i2c_mtx, wait_ticks) == pdTRUE;
+}
+
+static inline void i2c_unlock(void) {
+    if (g_i2c_mtx) xSemaphoreGive(g_i2c_mtx);
+}
+
+static void imu_i2c_ensure_installed(uint8_t port, uint8_t sda, uint8_t scl) {
+    if (!g_i2c_mtx) {
+        g_i2c_mtx = xSemaphoreCreateMutex();
+    }
+    if (!g_i2c_installed) {
+        g_i2c_port = (i2c_port_t)port;
+        i2c_config_t c = {.mode=I2C_MODE_MASTER,.sda_io_num=sda,.scl_io_num=scl,
+                          .sda_pullup_en=GPIO_PULLUP_ENABLE,.scl_pullup_en=GPIO_PULLUP_ENABLE,
+                          .master.clk_speed=200000};
+        ESP_ERROR_CHECK(i2c_param_config(g_i2c_port,&c));
+        ESP_ERROR_CHECK(i2c_driver_install(g_i2c_port,c.mode,0,0,0));
+        g_i2c_installed = true;
+    }
+}
+
 static esp_err_t w(uint8_t a, uint8_t r, uint8_t v) {
     uint8_t b[2]={r,v};
-    return i2c_master_write_to_device(g_i2c_port,a,b,2,pdMS_TO_TICKS(10));
+    if (!i2c_lock(pdMS_TO_TICKS(50))) return ESP_ERR_TIMEOUT;
+    esp_err_t err = i2c_master_write_to_device(g_i2c_port,a,b,2,pdMS_TO_TICKS(20));
+    i2c_unlock();
+    return err;
 }
 static esp_err_t r(uint8_t a, uint8_t reg, uint8_t *d, size_t n) {
-    return i2c_master_write_read_device(g_i2c_port,a,&reg,1,d,n,pdMS_TO_TICKS(10));
+    if (!i2c_lock(pdMS_TO_TICKS(50))) return ESP_ERR_TIMEOUT;
+    esp_err_t err = i2c_master_write_read_device(g_i2c_port,a,&reg,1,d,n,pdMS_TO_TICKS(20));
+    i2c_unlock();
+    return err;
 }
 
 /* SLV0 写/读 AK8963 — 先停再配 */
@@ -189,16 +221,8 @@ void imu_stop(void) {
 
 void imu_init(uint8_t port, uint8_t sda, uint8_t scl, uint8_t addr) {
     if (g_imu_ready) return;   // 幂等: 已初始化直接返回
-    g_i2c_port = (i2c_port_t)port;
     (void)addr;
-    if (!g_i2c_installed) {
-        i2c_config_t c = {.mode=I2C_MODE_MASTER,.sda_io_num=sda,.scl_io_num=scl,
-                          .sda_pullup_en=GPIO_PULLUP_ENABLE,.scl_pullup_en=GPIO_PULLUP_ENABLE,
-                          .master.clk_speed=100000};
-        ESP_ERROR_CHECK(i2c_param_config(g_i2c_port,&c));
-        ESP_ERROR_CHECK(i2c_driver_install(g_i2c_port,c.mode,0,0,0));
-        g_i2c_installed = true;
-    }
+    imu_i2c_ensure_installed(port, sda, scl);
     // 扫描识别 MPU6050/MPU6500/MPU9250 — 上电初期传感器未稳定可能扫不到, 延时重试最多 3 次
     // WHO_AM_I: 6050=0x68, 6500=0x70, 9250=0x71, 9255=0x73
     //   ⚠ 下面 a 扫的 0x68/0x69 是 **I2C 地址** (跟随 AD0), 别和 WHO_AM_I 的**值**搞混。
@@ -752,6 +776,42 @@ STATIC mp_obj_t mi_mag_cal_finish(void){
     return mp_obj_new_float(r);}
 STATIC MP_DEFINE_CONST_FUN_OBJ_0(mi_mag_cal_finish_o,mi_mag_cal_finish);
 
+bool imu_i2c_write(uint8_t addr, const uint8_t *data, size_t len) {
+    if (!data || len == 0) return false;
+    imu_i2c_ensure_installed(0, 14, 21);
+    if (!i2c_lock(pdMS_TO_TICKS(100))) return false;
+    esp_err_t err = i2c_master_write_to_device(g_i2c_port, addr, data, len, pdMS_TO_TICKS(50));
+    i2c_unlock();
+    return err == ESP_OK;
+}
+
+bool imu_i2c_probe(uint8_t addr) {
+    imu_i2c_ensure_installed(0, 14, 21);
+    if (!i2c_lock(pdMS_TO_TICKS(100))) return false;
+    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
+    i2c_master_start(cmd);
+    i2c_master_write_byte(cmd, (addr << 1) | I2C_MASTER_WRITE, true);
+    i2c_master_stop(cmd);
+    esp_err_t err = i2c_master_cmd_begin(g_i2c_port, cmd, pdMS_TO_TICKS(20));
+    i2c_cmd_link_delete(cmd);
+    i2c_unlock();
+    return err == ESP_OK;
+}
+
+STATIC mp_obj_t mi_i2c_write(mp_obj_t addr_obj, mp_obj_t buf_obj) {
+    uint8_t addr = (uint8_t)mp_obj_get_int(addr_obj);
+    mp_buffer_info_t bi;
+    mp_get_buffer_raise(buf_obj, &bi, MP_BUFFER_READ);
+    return mp_obj_new_bool(imu_i2c_write(addr, (const uint8_t *)bi.buf, bi.len));
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_2(mi_i2c_write_o, mi_i2c_write);
+
+STATIC mp_obj_t mi_i2c_probe(mp_obj_t addr_obj) {
+    uint8_t addr = (uint8_t)mp_obj_get_int(addr_obj);
+    return mp_obj_new_bool(imu_i2c_probe(addr));
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_1(mi_i2c_probe_o, mi_i2c_probe);
+
 STATIC const mp_rom_map_elem_t table[]={
     {MP_ROM_QSTR(MP_QSTR___name__),MP_ROM_QSTR(MP_QSTR_bpuppy_imu)},
     {MP_ROM_QSTR(MP_QSTR_init),MP_ROM_PTR(&mi_init_o)},
@@ -767,6 +827,8 @@ STATIC const mp_rom_map_elem_t table[]={
     {MP_ROM_QSTR(MP_QSTR_mag_cal_collect),MP_ROM_PTR(&mi_mag_cal_collect_o)},
     {MP_ROM_QSTR(MP_QSTR_mag_cal_preview),MP_ROM_PTR(&mi_mag_cal_preview_o)},
     {MP_ROM_QSTR(MP_QSTR_finish_mag_cal),MP_ROM_PTR(&mi_mag_cal_finish_o)},
+    {MP_ROM_QSTR(MP_QSTR_i2c_write),MP_ROM_PTR(&mi_i2c_write_o)},
+    {MP_ROM_QSTR(MP_QSTR_i2c_probe),MP_ROM_PTR(&mi_i2c_probe_o)},
 };
 STATIC MP_DEFINE_CONST_DICT(glob,table);
 const mp_obj_module_t bpuppy_imu_module={.base={&mp_type_module},.globals=(mp_obj_dict_t*)&glob};

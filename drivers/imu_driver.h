@@ -23,6 +23,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -98,6 +99,10 @@ float imu_finish_mag_cal(void);
 
 // 软铁 3×3 矩阵 (行优先), 默认单位阵
 extern float g_mag_soft_iron[9];
+
+// 共享 I2C0 接口 (带 FreeRTOS 互斥锁, 供 OLED 等外设与 IMU 共存)
+bool imu_i2c_write(uint8_t addr, const uint8_t *data, size_t len);
+bool imu_i2c_probe(uint8_t addr);
 
 #ifdef __cplusplus
 }
